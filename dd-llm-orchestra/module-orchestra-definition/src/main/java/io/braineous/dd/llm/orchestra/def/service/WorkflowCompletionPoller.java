@@ -7,6 +7,8 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
+import io.braineous.dd.llm.transaction.model.TxExecutionResult;
+
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -44,6 +46,11 @@ public class WorkflowCompletionPoller {
 
     private final ConcurrentHashMap<String, String> completed =
             new ConcurrentHashMap<String, String>();
+
+    private final ConcurrentHashMap<String, TxExecutionResult> retained =
+            new ConcurrentHashMap<String, TxExecutionResult>();
+
+    private BeamResultPublisher beamResultPublisher;
 
     public WorkflowCompletionPoller() {
     }
@@ -99,6 +106,10 @@ public class WorkflowCompletionPoller {
     }
 
     public void register(String executionId, Function<String, String> statusReader) {
+        register(executionId, statusReader, null);
+    }
+
+    public void register(String executionId, Function<String, String> statusReader, TxExecutionResult beamResult) {
         if (executionId == null || executionId.trim().isEmpty()) {
             return;
         }
@@ -114,6 +125,10 @@ public class WorkflowCompletionPoller {
         AtomicBoolean gate = new AtomicBoolean(false);
         if (this.active.putIfAbsent(executionId, gate) != null) {
             return;
+        }
+
+        if (beamResult != null) {
+            this.retained.putIfAbsent(executionId, beamResult);
         }
 
         long delay = this.intervalMs;
@@ -175,6 +190,17 @@ public class WorkflowCompletionPoller {
         return this.completed.containsKey(executionId);
     }
 
+    TxExecutionResult retainedResult(String executionId) {
+        if (executionId == null) {
+            return null;
+        }
+        return this.retained.get(executionId);
+    }
+
+    void setBeamResultPublisher(BeamResultPublisher beamResultPublisher) {
+        this.beamResultPublisher = beamResultPublisher;
+    }
+
     private void ensureStarted() {
         synchronized (this.lifecycle) {
             if (this.scheduler == null || this.scheduler.isShutdown()) {
@@ -232,5 +258,14 @@ public class WorkflowCompletionPoller {
 
     void onCompleted(String executionId) {
         Console.log("workflow.completion.poller.completed", executionId);
+        BeamResultPublisher publisher = this.beamResultPublisher;
+        if (publisher == null) {
+            return;
+        }
+        TxExecutionResult result = retainedResult(executionId);
+        if (result == null) {
+            return;
+        }
+        publisher.publish(result.toJson());
     }
 }

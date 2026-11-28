@@ -3,17 +3,32 @@ package io.braineous.dd.llm.orchestra.def.service;
 import ai.braineous.rag.prompt.cgo.api.Fact;
 import ai.braineous.rag.prompt.models.cgo.graph.GraphBuilder;
 import ai.braineous.rag.prompt.observe.Console;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import io.braineous.dd.llm.orchestra.def.model.ExecutionResult;
 import io.braineous.dd.llm.orchestra.def.model.Query;
 import io.braineous.dd.llm.orchestra.def.model.QueryExecutionResult;
 import io.braineous.dd.llm.orchestra.def.model.Transaction;
 import io.braineous.dd.llm.orchestra.def.model.Workflow;
 import io.braineous.dd.llm.orchestra.wf.runtime.ConductorClientService;
+import io.braineous.dd.llm.pg.model.TxStepResult;
+import io.braineous.dd.llm.query.client.QueryResult;
+import io.braineous.dd.llm.transaction.model.TxExecutionResult;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -157,6 +172,129 @@ public class ExecutorSPIIT {
         assertRemainsUnregistered(executionId, 1_000L);
     }
 
+    @Test
+    public void cognitiveTransactionReturnsAuthoritativeBeamResult() throws Exception {
+
+        GraphBuilder graphBuilder = GraphBuilder.getInstance();
+        graphBuilder.clear();
+        graphBuilder.addNode(payFact(PAY_1001, PAY_1001_TEXT));
+        graphBuilder.addNode(payFact(CUST_2001, CUST_2001_TEXT));
+        graphBuilder.addNode(payFact(PM_3001, PM_3001_TEXT));
+        graphBuilder.addNode(payFact(RISK_4001, RISK_4001_TEXT));
+        graphBuilder.addNode(payFact(POL_5001, POL_5001_TEXT));
+
+        Workflow workflow = buildWorkflow();
+        String workflowName = "cognitive_spi_it_" + System.currentTimeMillis();
+        workflow.setName(workflowName);
+
+        Map<String, Object> input = new HashMap<String, Object>();
+        input.put("k1", "v1");
+
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        PrintStream original = System.out;
+        System.setOut(new PrintStream(new Tee(original, captured), true, StandardCharsets.UTF_8));
+        TxExecutionResult result;
+        try {
+            result = executor.executeCognitiveTransaction(workflow, input);
+        } finally {
+            System.setOut(original);
+        }
+
+        String log = captured.toString(StandardCharsets.UTF_8);
+        Console.log("ExecutorSPIIT.cognitive", result == null ? "null" : result.toJson());
+
+        Assertions.assertNotNull(result);
+        Assertions.assertEquals(workflow.getTransaction().getDescription(), result.getDescription());
+        Assertions.assertTrue(result.isApproved());
+        Assertions.assertNotNull(result.getGateResult());
+        Assertions.assertTrue(result.getGateResult().isOk());
+        Assertions.assertNotNull(result.getGateResult().getWhy());
+        Assertions.assertFalse(result.getGateResult().getWhy().trim().isEmpty());
+
+        Assertions.assertEquals(3, result.getCommitOrder().size());
+        Assertions.assertEquals("q1_fetch_options", result.getCommitOrder().get(0));
+        Assertions.assertEquals("q2_rank_and_pick", result.getCommitOrder().get(1));
+        Assertions.assertEquals("q3_customer_message", result.getCommitOrder().get(2));
+
+        Assertions.assertEquals(3, result.getStepResults().size());
+        String[] descriptions = new String[] {
+                "Gather viable rebooking options.",
+                "Rank options and pick best.",
+                "Draft customer message."
+        };
+        for (int i = 0; i < result.getStepResults().size(); i++) {
+            TxStepResult step = result.getStepResults().get(i);
+            Assertions.assertEquals(result.getCommitOrder().get(i), step.getId());
+            Assertions.assertEquals(descriptions[i], step.getDescription());
+            QueryResult queryResult = step.getQueryResult();
+            Assertions.assertNotNull(queryResult);
+            Assertions.assertTrue(queryResult.isOk());
+            Assertions.assertNotNull(queryResult.getRequestJson());
+            Assertions.assertTrue(queryResult.getRequestJson().isJsonObject());
+            JsonObject queryExecutionJson = queryResult.getQueryExecutionJson();
+            Assertions.assertNotNull(queryExecutionJson);
+            Assertions.assertTrue(queryExecutionJson.isJsonObject());
+            Assertions.assertFalse(queryExecutionJson.entrySet().isEmpty());
+        }
+
+        JsonObject published = JsonParser.parseString(result.toJson()).getAsJsonObject();
+        Assertions.assertFalse(published.has("executionId"));
+
+        Assertions.assertFalse(log.contains("workflow.completion.kafkadd.status"), log);
+        Assertions.assertFalse(log.contains("executor.kafkadd.publish.error"), log);
+        Assertions.assertFalse(log.contains("__success_executionid___"), log);
+        Assertions.assertFalse(this.poller.isRegistered(workflowName));
+        Assertions.assertFalse(this.poller.isCompleted(workflowName));
+        assertNoConductorWorkflow(workflowName);
+    }
+
+    private void assertNoConductorWorkflow(String workflowName) throws Exception {
+        HttpClient client = HttpClient.newHttpClient();
+        HttpResponse<String> metadata = client.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:8080/api/metadata/workflow/" + workflowName))
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        Assertions.assertEquals(404, metadata.statusCode(), metadata.body());
+
+        String query = URLEncoder.encode("workflowType=\"" + workflowName + "\"", StandardCharsets.UTF_8);
+        HttpResponse<String> search = client.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:8080/api/workflow/search?start=0&size=10&query=" + query))
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        Assertions.assertEquals(200, search.statusCode(), search.body());
+        JsonObject body = JsonParser.parseString(search.body()).getAsJsonObject();
+        Assertions.assertEquals(0, body.get("totalHits").getAsInt(), search.body());
+
+        HttpResponse<String> running = client.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:8080/api/workflow/running/" + workflowName))
+                        .GET()
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        Assertions.assertEquals(200, running.statusCode(), running.body());
+        Assertions.assertEquals("[]", running.body().trim(), running.body());
+    }
+
+    private static final class Tee extends OutputStream {
+        private final OutputStream first;
+        private final OutputStream second;
+
+        private Tee(OutputStream first, OutputStream second) {
+            this.first = first;
+            this.second = second;
+        }
+
+        @Override
+        public void write(int value) throws IOException {
+            this.first.write(value);
+            this.second.write(value);
+        }
+    }
+
     private Workflow buildWorkflow() {
 
         Workflow workflow = new Workflow();
@@ -174,20 +312,15 @@ public class ExecutorSPIIT {
         String POL_5001 = "MerchantPolicy:POL-5001";
 
         String sql = ""
-                + "select decision, reason, code "
-                + "from llm "
+                + "select from llm "
                 + "where factId = '" + PAY_1001 + "' "
                 + "and relatedFactIds = '"
                 + CUST_2001 + ","
                 + PM_3001 + ","
                 + RISK_4001 + ","
                 + POL_5001 + "' "
-                + "control intent = 'decide_payment_capture', "
-                + "action = 'determine', "
-                + "subject = 'primary_payment_request', "
-                + "decision = 'allow_capture', "
-                + "basis = 'related_system_facts', "
-                + "goal = 'decision'";
+                + "expression = '' "
+                + "definition = 'When the expression is true, respond with exactly success. Otherwise, respond with exactly fail. The only legal replies are the single word success or the single word fail. Use lowercase only. Return no punctuation or additional text.'";
 
         Query q1 = new Query();
         q1.setId("q1_fetch_options");

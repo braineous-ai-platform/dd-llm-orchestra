@@ -152,20 +152,15 @@ public class V1ComplianceExecutorIT {
         String POL_5001 = "MerchantPolicy:POL-5001";
 
         String sql = ""
-                + "select decision, reason, code "
-                + "from llm "
+                + "select from llm "
                 + "where factId = '" + PAY_1001 + "' "
                 + "and relatedFactIds = '"
                 + CUST_2001 + ","
                 + PM_3001 + ","
                 + RISK_4001 + ","
                 + POL_5001 + "' "
-                + "control intent = 'decide_payment_capture', "
-                + "action = 'determine', "
-                + "subject = 'primary_payment_request', "
-                + "decision = 'allow_capture', "
-                + "basis = 'related_system_facts', "
-                + "goal = 'decision'";
+                + "expression = '' "
+                + "definition = 'When the expression is true, respond with exactly success. Otherwise, respond with exactly fail. The only legal replies are the single word success or the single word fail. Use lowercase only. Return no punctuation or additional text.'";
 
         Query q1 = new Query();
         q1.setId("q1_fetch_options");

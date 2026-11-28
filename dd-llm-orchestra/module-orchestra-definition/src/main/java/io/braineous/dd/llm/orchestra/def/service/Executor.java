@@ -8,9 +8,7 @@ import io.braineous.dd.llm.orchestra.def.model.Query;
 import io.braineous.dd.llm.orchestra.def.model.Transaction;
 import io.braineous.dd.llm.orchestra.def.model.Workflow;
 import io.braineous.dd.llm.pg.model.TxStepResult;
-import io.braineous.dd.llm.pg.services.PolicyGateOrchestrator;
 import io.braineous.dd.llm.query.client.QueryResult;
-import io.braineous.dd.llm.query.client.RESTClient;
 import io.braineous.dd.llm.transaction.model.TxExecutionRequest;
 import io.braineous.dd.llm.transaction.model.TxExecutionResult;
 import io.braineous.dd.llm.transaction.model.TxStepRequest;
@@ -42,6 +40,12 @@ public class Executor implements ExecutorSPI {
     @Inject
     private WorkflowCompletionPoller completionPoller;
 
+    @Inject
+    private BeamResultPublisher beamResultPublisher;
+
+    @Inject
+    private TransactionService beamTransactionService;
+
     //-------------------------------------------------
     // For UT/IT mode testing-only
     private boolean activeExeMode = true;
@@ -52,6 +56,14 @@ public class Executor implements ExecutorSPI {
 
     void setCompletionPoller(WorkflowCompletionPoller completionPoller) {
         this.completionPoller = completionPoller;
+    }
+
+    void setBeamResultPublisher(BeamResultPublisher beamResultPublisher) {
+        this.beamResultPublisher = beamResultPublisher;
+    }
+
+    void setBeamTransactionService(TransactionService beamTransactionService) {
+        this.beamTransactionService = beamTransactionService;
     }
     //---------------------------------------------------
 
@@ -141,10 +153,7 @@ public class Executor implements ExecutorSPI {
             request.getCommitOrder().add(queryId);
         }
 
-        TransactionService transactionService =
-                new TransactionService(new RESTClient(), new PolicyGateOrchestrator());
-
-        TxExecutionResult txResult = transactionService.execute(request);
+        TxExecutionResult txResult = this.beamTransactionService.execute(request);
 
         String stoppedAtQueryId = null;
 
@@ -223,7 +232,7 @@ public class Executor implements ExecutorSPI {
 
             ExecutionResult result = ExecutionResult.success(workflow.getName(), tx.getDescription(), results);
             result.setExecutionId(executionId);
-            watchForCompletion(executionId);
+            watchForCompletion(executionId, txResult);
             return result;
         }
 
@@ -231,15 +240,100 @@ public class Executor implements ExecutorSPI {
         return result;
     }
 
+    public TxExecutionResult executeCognitiveTransaction(Workflow workflow, Map<String, Object> input) {
+
+        if (workflow == null) {
+            throw new IllegalArgumentException("ORCH_EXEC_NULL_WORKFLOW: workflow cannot be null");
+        }
+
+        if (workflow.getTransaction() == null) {
+            throw new IllegalArgumentException("ORCH_EXEC_NULL_TRANSACTION: workflow.transaction cannot be null");
+        }
+
+        if (input == null) {
+            throw new IllegalArgumentException("ORCH_EXEC_NULL_INPUT: execution input cannot be null");
+        }
+
+        Transaction tx = workflow.getTransaction();
+
+        if (tx.getCommitOrder() == null || tx.getCommitOrder().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "ORCH_EXEC_EMPTY_COMMIT_ORDER: transaction.commitOrder cannot be null/empty");
+        }
+
+        Map<String, Query> byId = indexQueries(tx);
+
+        int commitOrderSize = tx.getCommitOrder().size();
+
+        int queryListSize = 0;
+        if (tx.getQueries() != null) {
+            queryListSize = tx.getQueries().size();
+        }
+
+        int uniqueQueryIdCount = byId.size();
+
+        if (uniqueQueryIdCount != commitOrderSize) {
+            throw new IllegalArgumentException(
+                    "ORCH_EXEC_COMMIT_ORDER_MISMATCH: commitOrder size must equal unique query id count. commitOrderSize="
+                            + commitOrderSize
+                            + ", uniqueQueryIdCount=" + uniqueQueryIdCount
+                            + ", queriesListSize=" + queryListSize);
+        }
+
+        TxExecutionRequest request = new TxExecutionRequest();
+        request.setDescription(tx.getDescription());
+
+        for (int i = 0; i < tx.getCommitOrder().size(); i++) {
+
+            String queryId = tx.getCommitOrder().get(i);
+
+            if (queryId == null) {
+                throw new IllegalArgumentException(
+                        "ORCH_EXEC_NULL_QUERY_ID: commitOrder contains null queryId at index " + i);
+            }
+
+            Query q = byId.get(queryId);
+            if (q == null) {
+                throw new IllegalArgumentException(
+                        "ORCH_EXEC_QUERY_NOT_FOUND: commitOrder references queryId not found in transaction.queries: "
+                                + queryId);
+            }
+
+            TxStepRequest step = new TxStepRequest();
+            step.setId(q.getId());
+            step.setDescription(q.getDescription());
+            step.setSql(q.getSql());
+            request.getSteps().add(step);
+            request.getCommitOrder().add(queryId);
+        }
+
+        return this.beamTransactionService.execute(request);
+    }
+
     public String getWorkflowStatus(String executionId) {
         return this.clientService.getWorkflowClient().getWorkflow(executionId, false).getStatus().name();
     }
 
-    private void watchForCompletion(String executionId) {
+    private void publishApprovedResult(TxExecutionResult result) {
+        if (result == null || !result.isApproved()) {
+            return;
+        }
+        BeamResultPublisher publisher = this.beamResultPublisher;
+        if (publisher == null) {
+            return;
+        }
+        try {
+            publisher.publish(result.toJson());
+        } catch (Exception e) {
+            Console.log("executor.kafkadd.publish.error", String.valueOf(e));
+        }
+    }
+
+    private void watchForCompletion(String executionId, TxExecutionResult beamResult) {
         if (this.completionPoller == null) {
             return;
         }
-        this.completionPoller.register(executionId, this::getWorkflowStatus);
+        this.completionPoller.register(executionId, this::getWorkflowStatus, beamResult);
     }
 
     private Map<String, Query> indexQueries(Transaction tx) {
